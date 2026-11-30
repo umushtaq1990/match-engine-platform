@@ -788,6 +788,89 @@ schema doesn't actually use. Unit-tested (`tests/chatbot/test_guardrails.py`,
 addresses in non-US formats without a recognized street suffix, and candidate names themselves if
 that were ever decided to need protecting (it currently deliberately isn't — see point 2 above).
 
+## LlamaIndex retrieval comparison (2026-11-30)
+
+**Motivation.** A capability demonstration, not a planned migration: build a second, fully
+decoupled retrieval implementation on top of LlamaIndex's own `Document`/`VectorStoreIndex`/
+retriever abstractions, and measure it head-to-head against the existing hand-rolled pgvector/HNSW
+retrieval (`app/chatbot/retrieval.py`'s `retrieve_chunks`) on the same golden questions. Same
+"evaluate first, document honestly, decide after" discipline as every other dated section in this
+file — a negative or mixed result is a valid, documented outcome, not a failure.
+
+**What was built** (all new, nothing existing touched):
+- `app/chatbot/eval/llamaindex_retriever.py` — `OllamaEmbedding(BaseEmbedding)`, a custom LlamaIndex
+  embedding provider wired to this project's own `app.extraction.ollama_client.embed`/`embed_batch`
+  (deliberately not `llama-index-embeddings-ollama`, to keep exactly one Ollama HTTP client/timeout
+  policy/MLflow tracing path); `build_index()` builds an in-memory `VectorStoreIndex` directly from
+  `TextNode`s over `DocumentChunk` rows (not `from_documents`, which would risk re-splitting
+  already-chunked text — confirmed live); `retrieve()`.
+- `app/chatbot/eval/run_llamaindex_eval.py` — calls `llamaindex_retriever.retrieve` and
+  `retrieve_chunks` independently per golden question, bypassing the LangGraph agent for **both**
+  sides (see "Why the agent is bypassed" below), and writes `ChatEvalResult` rows under two new
+  `retrieval_mode` values, `"llamaindex"`/`"pgvector_direct"`.
+- `tests/chatbot/test_llamaindex_retriever.py` — 5 unit tests for `OllamaEmbedding`, mocked
+  Ollama client, no live DB/Ollama needed.
+- `llama-index-core==0.14.25` added to `requirements-golden-drilldown.txt` (measured ~84MB RSS at
+  import, real deps nltk/tiktoken/pillow/numpy/aiohttp — not the lightweight bundle a surface read
+  of its own dependency list first suggested) and `requirements-dev.txt`.
+
+**Zero blast radius, checkable**: nothing changed in `app/chatbot/graph.py`, `app/chatbot/tools.py`,
+`app/chatbot/retrieval.py`, or `app/golden/drilldown/pages/9_Chatbot.py`. The live chat page's
+behavior is completely unaffected either way.
+
+**Why the agent is bypassed for both sides.** Going through `run_chat_turn`/`run_retrieval_turn`
+would confound the comparison: many `candidate_profile`/`job_description` golden questions already
+score a perfect 1.0/1.0 via the `lookup_structured_data` exact-id-lookup tool rather than via chunk
+search at all (see `run_chatbot_eval.py`'s own docstring). Calling each retriever directly, with no
+tool-decision step, measures *retrieval quality*, not *agent tool-routing quality*. One real
+consequence: these `"llamaindex"`/`"pgvector_direct"` rows are **not directly comparable** to the
+existing `"agent"`/`"agent+graph"` rows in the same `ChatEvalResult` table.
+
+**Measured results** (live run, 2026-11-30, `--n-candidates 10 --n-jobs 10 --n-skills 10
+--n-courses 10`, `top_k=5`, `all-minilm`, 100 questions — 30 candidate_profile, 30 job_description,
+20 course, 10 skill — against 9,437 indexed chunks):
+
+| mode | precision@5 (overall) | recall@5 (overall) |
+|---|---|---|
+| llamaindex | 0.0422 | 0.2111 |
+| pgvector_direct | 0.0667 | 0.3333 |
+
+Per category:
+
+| category | llamaindex precision/recall | pgvector_direct precision/recall |
+|---|---|---|
+| candidate_profile | 0.0 / 0.0 | 0.0 / 0.0 |
+| job_description | 0.0 / 0.0 | 0.0 / 0.0 |
+| skill | 0.04 / 0.20 | 0.20 / 1.00 |
+| course | 0.17 / 0.85 | 0.20 / 1.00 |
+
+The `candidate_profile`/`job_description` hard zero on **both** sides is expected, not a bug —
+confirmed by spot-checking a sample question live (`"How many years of experience does candidate 1
+have?"`): the correct chunk exists and literally contains the answer, but neither retriever ranks it
+in the top 5, because this is exactly the known `all-minilm` limitation already documented in
+`run_chatbot_eval.py`: a literal id token carries ~zero embedding weight among thousands of
+near-identical-shaped chunks, which is precisely why `lookup_structured_data` exists instead of
+relying on chunk search for these two categories. On `skill`/`course` — genuinely content-based
+questions, not id-lookup — `pgvector_direct` outperforms `llamaindex` by a clear margin at identical
+`top_k`, same embedding model, same underlying chunk text.
+
+**What this does NOT prove**: no end-to-end agent/answer-quality comparison; no indexing/write-path/
+persistence/latency comparison (LlamaIndex's default in-memory `SimpleVectorStore` is rebuilt from
+scratch every run, not a production retrieval path); both sides use the identical embedding
+model/text/HTTP client, so the measured delta reflects retrieval/ranking math, not an embedding-space
+mismatch. This is a real data point and a capability demonstration, not a basis for replacing
+`retrieve_chunks` — on this golden set, at this `top_k`, the existing hand-rolled pgvector/HNSW
+retrieval measurably outperforms the LlamaIndex-based alternative wherever the two differ at all.
+
+**Operational note discovered during this run**: the eval script's first Ollama call hung
+indefinitely (3+ hours observed, no error) when the `mlflow` Docker service wasn't running —
+`MLFLOW_TRACKING_URI` is set unconditionally to `http://mlflow:5000` in this container's environment,
+and unlike a plain `httpx` call (which fails fast on DNS resolution), mlflow's own trace-export path
+did not. Starting the `mlflow` service resolved it immediately (confirmed: the same `embed_batch`
+call that had hung for hours completed in under 2 seconds once `mlflow` was up). Any future run of
+this (or the existing `run_chatbot_eval.py`/`run_retrieval_eval.py`) eval scripts in a fresh container
+should bring up `mlflow` alongside `db`/`neo4j`/`ollama`, not just the app container itself.
+
 ## Known Limitations
 
 - 11 of 100 courses share a title with another course (`Course.title` has no uniqueness
