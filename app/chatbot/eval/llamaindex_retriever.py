@@ -124,6 +124,17 @@ def build_index(
                 "chunk_id": chunk.id, "source_type": chunk.source_type,
                 "source_entity_id": chunk.source_entity_id,
             },
+            # Without this, `embed_nodes` embeds `get_content(metadata_mode=EMBED)`,
+            # not raw `text` -- by default that's the metadata dict rendered as
+            # "chunk_id: 49\nsource_type: skill\n...\n\n<text>" prepended ahead of
+            # the actual chunk text. Confirmed live (2026-11-30): this silently
+            # degraded retrieval badly (a "skill" query returned zero skill chunks
+            # in the top 5) by polluting every indexed vector with raw id numbers
+            # while queries embed cleanly with no such prefix -- a systematic
+            # train/query mismatch, not a fair comparison. These three fields are
+            # still on `metadata` (read back after retrieval, never used for
+            # ranking) -- only excluded from what gets embedded.
+            excluded_embed_metadata_keys=["chunk_id", "source_type", "source_entity_id"],
         )
         for chunk in chunks
     ]

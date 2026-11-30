@@ -826,13 +826,29 @@ tool-decision step, measures *retrieval quality*, not *agent tool-routing qualit
 consequence: these `"llamaindex"`/`"pgvector_direct"` rows are **not directly comparable** to the
 existing `"agent"`/`"agent+graph"` rows in the same `ChatEvalResult` table.
 
-**Measured results** (live run, 2026-11-30, `--n-candidates 10 --n-jobs 10 --n-skills 10
+**Bug found and fixed during this comparison: metadata leaking into embedded text.** The first live
+run showed LlamaIndex losing to `pgvector_direct` by a wide margin on `skill`/`course` (e.g. skill
+precision@5 0.04 vs. 0.20) — wide enough, on supposedly identical embeddings, to be suspicious rather
+than just "a real quality gap." Root-caused live rather than accepted at face value: LlamaIndex's
+indexing path embeds `node.get_content(metadata_mode=EMBED)`, not a node's raw `text` — and by
+default that renders the node's full metadata dict as text *ahead of* the real content. This
+project's `TextNode`s carried `chunk_id`/`source_type`/`source_entity_id` as metadata (for reading
+back after retrieval), with no `excluded_embed_metadata_keys` set, so every indexed chunk was
+actually embedded as e.g. `"chunk_id: 49\nsource_type: skill\nsource_entity_id: 1\n\nSkill: Python.
+Category: programming."` — raw id numbers polluting the vector — while queries embedded cleanly with
+no such prefix. Confirmed directly: the stored vector for that exact node had only 0.56 cosine
+similarity to a fresh embedding of its own clean text (should be ~1.0). Fixed in
+`llamaindex_retriever.py`'s `build_index()` by adding
+`excluded_embed_metadata_keys=["chunk_id", "source_type", "source_entity_id"]` to the `TextNode`
+constructor — those fields stay on `metadata` for retrieval, just excluded from what gets embedded.
+
+**Measured results, post-fix** (live run, 2026-11-30, `--n-candidates 10 --n-jobs 10 --n-skills 10
 --n-courses 10`, `top_k=5`, `all-minilm`, 100 questions — 30 candidate_profile, 30 job_description,
 20 course, 10 skill — against 9,437 indexed chunks):
 
 | mode | precision@5 (overall) | recall@5 (overall) |
 |---|---|---|
-| llamaindex | 0.0422 | 0.2111 |
+| llamaindex | 0.0667 | 0.3333 |
 | pgvector_direct | 0.0667 | 0.3333 |
 
 Per category:
@@ -841,26 +857,33 @@ Per category:
 |---|---|---|
 | candidate_profile | 0.0 / 0.0 | 0.0 / 0.0 |
 | job_description | 0.0 / 0.0 | 0.0 / 0.0 |
-| skill | 0.04 / 0.20 | 0.20 / 1.00 |
-| course | 0.17 / 0.85 | 0.20 / 1.00 |
+| skill | 0.20 / 1.00 | 0.20 / 1.00 |
+| course | 0.20 / 1.00 | 0.20 / 1.00 |
 
-The `candidate_profile`/`job_description` hard zero on **both** sides is expected, not a bug —
-confirmed by spot-checking a sample question live (`"How many years of experience does candidate 1
-have?"`): the correct chunk exists and literally contains the answer, but neither retriever ranks it
-in the top 5, because this is exactly the known `all-minilm` limitation already documented in
-`run_chatbot_eval.py`: a literal id token carries ~zero embedding weight among thousands of
-near-identical-shaped chunks, which is precisely why `lookup_structured_data` exists instead of
-relying on chunk search for these two categories. On `skill`/`course` — genuinely content-based
-questions, not id-lookup — `pgvector_direct` outperforms `llamaindex` by a clear margin at identical
-`top_k`, same embedding model, same underlying chunk text.
+**Identical, to four decimal places, in every category.** This is the expected, correct outcome once
+the bug above is fixed, not a coincidence: both retrievers embed the same clean chunk text with the
+same model (`all-minilm`), search the same 9,437-chunk corpus, and rank by the same cosine-similarity
+math (LlamaIndex's default `SimpleVectorStore` similarity mode is cosine, same as pgvector's
+`cosine_distance`) — two independently-built nearest-neighbor search engines over identical vectors
+necessarily return the same top-k. The `candidate_profile`/`job_description` hard zero on both sides
+is a separate, already-understood limitation, not this bug: confirmed by spot-checking a sample
+question live (`"How many years of experience does candidate 1 have?"`) — the correct chunk exists
+and literally contains the answer, but neither retriever ranks it in the top 5, exactly the known
+`all-minilm` limitation already documented in `run_chatbot_eval.py`: a literal id token carries
+~zero embedding weight among thousands of near-identical-shaped chunks, which is precisely why
+`lookup_structured_data` exists instead of relying on chunk search for these two categories.
 
 **What this does NOT prove**: no end-to-end agent/answer-quality comparison; no indexing/write-path/
 persistence/latency comparison (LlamaIndex's default in-memory `SimpleVectorStore` is rebuilt from
-scratch every run, not a production retrieval path); both sides use the identical embedding
-model/text/HTTP client, so the measured delta reflects retrieval/ranking math, not an embedding-space
-mismatch. This is a real data point and a capability demonstration, not a basis for replacing
-`retrieve_chunks` — on this golden set, at this `top_k`, the existing hand-rolled pgvector/HNSW
-retrieval measurably outperforms the LlamaIndex-based alternative wherever the two differ at all.
+scratch every run, not a production retrieval path, and was measurably slower to build here —
+~120-140s to embed 9,437 chunks in its default batches of 10, vs. pgvector/HNSW serving the same
+corpus from precomputed `EntityEmbedding` rows in milliseconds). This is a real data point and a
+capability demonstration, not a basis for replacing `retrieve_chunks`: on this golden set, LlamaIndex's
+retrieval abstraction — once correctly configured — is exactly as accurate as the existing hand-rolled
+implementation, with no indexing/persistence story of its own. The more interesting finding than the
+numbers themselves is the bug: it's a real, easy-to-miss LlamaIndex footgun (metadata silently
+entering the embedded text) worth knowing about before trusting `VectorStoreIndex` defaults on any
+metadata-bearing corpus.
 
 **Operational note discovered during this run**: the eval script's first Ollama call hung
 indefinitely (3+ hours observed, no error) when the `mlflow` Docker service wasn't running —
