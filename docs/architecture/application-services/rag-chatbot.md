@@ -1061,6 +1061,91 @@ already documented for the single-agent case (see Known Limitations) — the sup
 it, and arguably made the redundant-call pattern more visible, not less; a reasonable follow-up
 (de-duplicating repeated specialist+argument pairs before re-invoking) is not done this pass.
 
+## Memory/context layer (2026-12-01)
+
+**Motivation.** Last of three planned agentic-AI capability additions (MCP server → multi-agent
+orchestration → memory/context layer). Demonstrates LangGraph's own canonical two-part memory
+architecture — a **checkpointer** for short-term, thread-scoped memory, and a **store** for long-term,
+cross-thread memory — extending `app/chatbot/multi_agent.py` (step 2), not the live single-agent
+`graph.py`/chat page.
+
+**What was built** (all additive, every new parameter defaults to `None`/off):
+- `app/chatbot/multi_agent.py` extended: `_build_graph` gained an optional `checkpointer` param
+  (`workflow.compile(checkpointer=checkpointer)`); `run_multi_agent_turn` gained `thread_id` (resumes
+  `MultiAgentState` — specifically `specialist_calls` — across calls sharing a `thread_id`) and
+  `store`/`user_id` (long-term facts, namespaced `(user_id, "facts")`, recalled into a new
+  `remembered_facts` state field at the start of every turn on any thread) plus a new 4th specialist,
+  `memory_specialist`, that writes a fact the user explicitly asks to be remembered. Omitting all four
+  new parameters reproduces today's exact one-shot, stateless behavior — verified by a dedicated
+  regression test, not just by inspection.
+  `langgraph-checkpoint-postgres==3.2.1` added to `app/requirements-golden-drilldown.txt` — provides
+  both `PostgresSaver` (checkpointer) and `PostgresStore` (store), confirmed live by inspecting the
+  wheel's own `__init__.py` exports before committing to it.
+- `tests/chatbot/test_multi_agent.py` extended — 8 new tests (20 total), using `InMemorySaver`/
+  `InMemoryStore` (zero new dependency, no live DB needed): same-thread checkpoint resumption,
+  cross-thread isolation, cross-thread long-term recall, the `memory_specialist`'s write path, and a
+  regression test proving the old stateless call shape is unchanged.
+- `app/chatbot/eval/run_multi_agent_smoke_test.py` extended with a `--memory` flag demonstrating both
+  mechanisms against real Postgres.
+
+**Zero blast radius, checkable**: nothing changed in `graph.py`/`tools.py`/`retrieval.py`/
+`access_control.py`/`mcp_server.py`/the live chat page; every existing call to
+`run_multi_agent_turn`/`_build_graph` still works with no new required arguments (20/20 tests pass,
+including the pre-existing 12 unmodified).
+
+**The memory key decision.** Long-term facts are scoped by `user_id`, never `role` —
+`app.chatbot.models.ChatSession.role` is explicitly documented as "a snapshot of the user's role at
+session start," not a stable identity, whereas `ChatSession.user_id` is the durable, cross-session
+identity `app.chatbot.guardrails`'s rate limiter already keys on. Same security discipline as
+`role`/`thread_id` elsewhere in this project: `user_id`/`thread_id` are plain parameters supplied by the
+trusted caller, never a field the supervisor's JSON output can set (checked structurally by
+`test_supervisor_schema_has_no_user_id_or_thread_id_field`) — the only LLM-influenced piece of long-term
+memory is a remembered fact's *text*, never *whose* memory it's filed under or *which* thread resumes.
+
+**Two real gotchas found and fixed during implementation** (same "confirmed live, not assumed"
+discipline as every other dependency added this session):
+1. `langgraph-checkpoint-postgres`'s declared `psycopg` dependency doesn't pull in the `[binary,pool]`
+   extra — without it, `PostgresSaver`/`PostgresStore` fail at import with "no pq wrapper available" (no
+   libpq on this host). Fixed: `psycopg[binary,pool]==3.3.9` pinned explicitly alongside it.
+2. `DATABASE_URL` is a SQLAlchemy connection string (`postgresql+psycopg2://...`), but
+   `PostgresSaver`/`PostgresStore` are built on psycopg v3, which doesn't understand the `+psycopg2`
+   dialect suffix — the smoke test strips it before calling `.from_conn_string()`.
+3. (Noticed, not fixed this pass) `app/requirements-golden-drilldown.txt`/`-dev.txt` pin
+   `langgraph==1.2.24`, but the local dev `.venv` actually has `langgraph==0.2.60` installed — a real
+   drift between the pin and what's installed locally. Didn't block this work (both versions expose the
+   same `StateGraph`/`add_conditional_edges`/checkpointer-kwarg API relied on here), but should be
+   re-synced (`pip install -r app/requirements-dev.txt`) before relying on anything 1.x-specific.
+
+**Measured results, live** (run against the golden-drilldown container, real Postgres, `qwen2.5:3b`):
+
+*Short-term memory*, same `thread_id="smoke-test-thread"`:
+- Turn 1 ("What skills do Python-focused candidates typically have?"): `ranking_specialist` then
+  `retrieval_specialist`, 2 hops recorded.
+- Turn 2 ("And which of those also have AWS experience?"), same thread: the resumed `specialist_calls`
+  trace shows turn 1's `ranking_specialist`/`retrieval_specialist` hops still present, THEN two new
+  `retrieval_specialist` hops for turn 2's own query ("skills Python AND AWS") — real proof the
+  checkpointed state carried over rather than resetting.
+
+*Long-term memory*, same `user_id="smoke-test-user"`, two DIFFERENT threads:
+- Thread A: "Remember that I only want to see Python candidates from now on." → routed to
+  `memory_specialist`, which wrote the fact; `remembered_facts` on this turn already shows it.
+- Thread B (brand new `thread_id`, same `user_id`): "What candidates would you recommend?" →
+  `remembered_facts` still shows `['remember that I only want to see Python candidates from now on.', ...]`
+  even though thread B shares no checkpointed state with thread A at all — the fact that it's visible
+  here specifically because of the cross-thread `store`, not the per-thread `checkpointer`. The final
+  answer correctly recommends Python candidates (Kimberly Dudley, Daniel Bright, Lisa Alvarado, Amber
+  Wright, Abigail Shaffer) without being re-asked.
+
+**What this does NOT prove / still open**: the small model again didn't reliably decide to `"finish"`
+early — in the long-term-memory demo it called `memory_specialist` with the identical fact text twice
+before the `max_hops` cap ended the loop (same already-documented small-model-routing limitation, not a
+new issue); the remembered fact's stored text is the user's raw phrasing ("remember that I only want to
+see Python candidates from now on.") rather than a cleanly extracted preference ("prefers Python
+candidates") — works for this demo's purposes but a real product would want the model to normalize the
+fact before storing it, not done this pass; no memory eviction/expiry policy (`PostgresStore` supports a
+`ttl` config, unused here); this is the last of the 3 planned additions — no further step is planned
+after this one.
+
 ## Known Limitations
 
 - 11 of 100 courses share a title with another course (`Course.title` has no uniqueness
@@ -1158,7 +1243,9 @@ it, and arguably made the redundant-call pattern more visible, not less; a reaso
   three planned agentic-AI capability additions. Known limit: the small model's supervisor often
   doesn't finish early, relying on the `max_hops` cap rather than its own judgement — not fixed this
   pass (see that section's "still open" note).
-- **Memory/context layer**: not started — planned after multi-agent orchestration.
+- **Memory/context layer: done (2026-12-01)** — see "Memory/context layer" above. Last of three planned
+  agentic-AI capability additions. Known limit: remembered facts are stored as the user's raw phrasing,
+  not normalized/extracted, and have no eviction/expiry policy — not fixed this pass.
 
 ## Related Documents
 

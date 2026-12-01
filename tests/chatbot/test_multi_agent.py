@@ -8,6 +8,9 @@ live-script split as test_mcp_server.py/run_mcp_smoke_test.py.
 import inspect
 import json
 
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+
 from app.chatbot import multi_agent
 from app.chatbot.retrieval import RetrievedChunk
 
@@ -46,18 +49,37 @@ def _scripted_generate_fn(supervisor_responses, synthesis_response="synthesized 
 
 def test_supervisor_schema_has_no_role_field():
     """The supervisor's JSON-schema output is the only LLM-controlled input
-    to this graph -- it must never carry a role-shaped field. See module
-    docstring's Security section."""
-    assert "role" not in json.dumps(multi_agent._SUPERVISOR_SCHEMA)
+    to this graph -- it must never carry a role-shaped field, with or
+    without memory enabled. See module docstring's Security section."""
+    assert "role" not in json.dumps(multi_agent._supervisor_schema(enable_memory=False))
+    assert "role" not in json.dumps(multi_agent._supervisor_schema(enable_memory=True))
+
+
+def test_supervisor_schema_has_no_user_id_or_thread_id_field():
+    """Same structural proof as the role test above, for the two new
+    memory-layer identity parameters -- see module docstring's Security
+    section: user_id/thread_id are trusted-caller parameters only, never
+    something the supervisor's JSON output can set."""
+    schema_text = json.dumps(multi_agent._supervisor_schema(enable_memory=True))
+    assert "user_id" not in schema_text
+    assert "thread_id" not in schema_text
 
 
 def test_no_node_function_exposes_a_role_parameter():
     """role flows in only via run_multi_agent_turn's own parameter, supplied
     by the trusted caller -- no node function reads/sets it from LLM output."""
     for fn in (multi_agent._retrieval_specialist, multi_agent._structured_data_specialist,
-               multi_agent._ranking_specialist):
+               multi_agent._ranking_specialist, multi_agent._memory_specialist):
         params = inspect.signature(fn).parameters
         assert "role" not in params
+
+
+def test_memory_specialist_has_no_user_id_param_settable_by_llm_output():
+    """user_id is a plain argument the caller (_build_graph's closure) supplies
+    directly -- never read from state["next_arguments"] (the LLM-controlled
+    field). Structural proof mirroring the role tests above."""
+    params = inspect.signature(multi_agent._memory_specialist).parameters
+    assert list(params) == ["store", "user_id", "state"]
 
 
 def test_route_from_supervisor_picks_chosen_specialist():
@@ -216,3 +238,130 @@ def test_run_multi_agent_turn_malformed_supervisor_response_falls_back_to_finish
     assert result["hops"] == 1
     assert result["specialist_calls"] == []
     assert result["answer"] == "synthesized answer"
+
+
+# --- Memory/context layer (step 3/3) ----------------------------------------
+# Uses InMemorySaver/InMemoryStore -- zero new dependency, no live DB needed,
+# the right choice for unit tests regardless of which backend the live demo
+# (PostgresSaver/PostgresStore) uses. See module docstring's Memory/context
+# layer section.
+
+def test_recall_facts_returns_previously_stored_facts():
+    store = InMemoryStore()
+    store.put(("alice", "facts"), "f1", {"text": "prefers Python candidates"})
+    store.put(("alice", "facts"), "f2", {"text": "based in Berlin"})
+    store.put(("bob", "facts"), "f3", {"text": "a different user's fact"})
+
+    facts = multi_agent.recall_facts(store, "alice")
+
+    assert set(facts) == {"prefers Python candidates", "based in Berlin"}
+
+
+def test_memory_specialist_writes_fact_under_the_given_user_id():
+    store = InMemoryStore()
+    state = {
+        "next_arguments": {"fact": "only wants AWS candidates"}, "specialist_calls": [],
+        "remembered_facts": [],
+    }
+
+    multi_agent._memory_specialist(store, "alice", state)
+
+    assert multi_agent.recall_facts(store, "alice") == ["only wants AWS candidates"]
+    assert multi_agent.recall_facts(store, "bob") == []
+    assert state["specialist_calls"][0]["specialist"] == multi_agent.SPECIALIST_MEMORY
+
+
+def test_run_multi_agent_turn_without_store_or_thread_id_is_unchanged(monkeypatch):
+    """Regression guard for the 'opt-in, default-off' claim -- omitting every
+    new memory-layer parameter must reproduce exactly today's one-shot,
+    stateless behavior."""
+    _patch_session(monkeypatch)
+    generate_fn = _scripted_generate_fn([json.dumps({"next": "finish", "arguments": {}})])
+
+    result = multi_agent.run_multi_agent_turn("employer", "question", generate_fn=generate_fn)
+
+    assert result["remembered_facts"] == []
+    assert result["specialist_calls"] == []
+
+
+def test_run_multi_agent_turn_resumes_specialist_calls_on_same_thread_id(monkeypatch):
+    _patch_session(monkeypatch)
+    monkeypatch.setattr(
+        multi_agent.tools, "search_knowledge_base",
+        lambda session, role, query, top_k=5: [
+            RetrievedChunk(chunk_id=1, text="x", source_type="skill", source_entity_id=1, tags=[],
+                            is_fresh=True),
+        ],
+    )
+    checkpointer = InMemorySaver()
+
+    first_fn = _scripted_generate_fn([
+        json.dumps({"next": "retrieval_specialist", "arguments": {"query": "python"}}),
+        json.dumps({"next": "finish", "arguments": {}}),
+    ])
+    first = multi_agent.run_multi_agent_turn(
+        "employer", "first question", generate_fn=first_fn, checkpointer=checkpointer, thread_id="t1",
+    )
+    assert len(first["specialist_calls"]) == 1
+
+    # Second turn, same thread_id, supervisor finishes immediately -- any
+    # specialist_calls present must be carried over from the checkpoint,
+    # not reset to [].
+    second_fn = _scripted_generate_fn([json.dumps({"next": "finish", "arguments": {}})])
+    second = multi_agent.run_multi_agent_turn(
+        "employer", "second question", generate_fn=second_fn, checkpointer=checkpointer, thread_id="t1",
+    )
+    assert len(second["specialist_calls"]) == 1  # carried over from turn 1, not reset
+    assert second["specialist_calls"][0]["specialist"] == multi_agent.SPECIALIST_RETRIEVAL
+
+
+def test_run_multi_agent_turn_different_thread_id_does_not_see_other_threads_state(monkeypatch):
+    _patch_session(monkeypatch)
+    monkeypatch.setattr(
+        multi_agent.tools, "search_knowledge_base",
+        lambda session, role, query, top_k=5: [],
+    )
+    checkpointer = InMemorySaver()
+
+    fn_a = _scripted_generate_fn([
+        json.dumps({"next": "retrieval_specialist", "arguments": {"query": "a"}}),
+        json.dumps({"next": "finish", "arguments": {}}),
+    ])
+    multi_agent.run_multi_agent_turn(
+        "employer", "question", generate_fn=fn_a, checkpointer=checkpointer, thread_id="thread-a",
+    )
+
+    fn_b = _scripted_generate_fn([json.dumps({"next": "finish", "arguments": {}})])
+    result_b = multi_agent.run_multi_agent_turn(
+        "employer", "question", generate_fn=fn_b, checkpointer=checkpointer, thread_id="thread-b",
+    )
+
+    assert result_b["specialist_calls"] == []
+
+
+def test_run_multi_agent_turn_recalls_facts_across_separate_threads(monkeypatch):
+    """The long-term-memory proof: a fact remembered on one thread must be
+    visible on a completely different, brand-new thread for the same
+    user_id -- this is the whole point of a cross-thread store, as opposed
+    to the thread-scoped checkpointer tested above."""
+    _patch_session(monkeypatch)
+    store = InMemoryStore()
+
+    remember_fn = _scripted_generate_fn([
+        json.dumps({
+            "next": "memory_specialist", "arguments": {"fact": "only wants Python candidates"},
+        }),
+        json.dumps({"next": "finish", "arguments": {}}),
+    ])
+    multi_agent.run_multi_agent_turn(
+        "employer", "remember that I only want Python candidates", generate_fn=remember_fn,
+        store=store, user_id="alice", thread_id="thread-1",
+    )
+
+    recall_fn = _scripted_generate_fn([json.dumps({"next": "finish", "arguments": {}})])
+    result = multi_agent.run_multi_agent_turn(
+        "employer", "a brand new conversation", generate_fn=recall_fn, store=store, user_id="alice",
+        thread_id="thread-2",
+    )
+
+    assert result["remembered_facts"] == ["only wants Python candidates"]
