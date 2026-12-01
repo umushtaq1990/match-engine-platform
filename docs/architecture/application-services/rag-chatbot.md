@@ -995,6 +995,72 @@ design); no multi-agent orchestration yet (planned next); no persistent memory/c
 calls (planned after that); this server is a read path only — it exposes no tool that writes to the
 DB, by construction (all 4 wrapped functions are read-only).
 
+## Multi-agent orchestration (2026-12-01)
+
+**Motivation.** Second of three planned agentic-AI capability additions (MCP server → multi-agent
+orchestration → memory/context layer, in that order — see Roadmap). Demonstrates the standard LangGraph
+"supervisor delegates to specialist sub-agents" architecture over the same four already-tested,
+fail-closed tools, decoupled from the live single-pass agent in `graph.py`.
+
+**What was built** (all new, nothing existing touched):
+- `app/chatbot/multi_agent.py` — a `StateGraph` with a `supervisor` node and three specialist nodes
+  (`retrieval_specialist` → `tools.search_knowledge_base`; `structured_data_specialist` →
+  `tools.lookup_structured_data` / `tools.lookup_graph_context`; `ranking_specialist` →
+  `tools.rank_by_criteria`), wired with `add_conditional_edges` in a loop: `supervisor` routes to one
+  specialist, which returns to `supervisor`, repeating until the supervisor says `"finish"` or a
+  `max_hops` cap is hit, then a `synthesize_answer` node composes the final answer from everything the
+  specialists gathered. Tool selection uses the same JSON-schema `response_format` prompting trick
+  `graph.py`'s `_decide_tools` already uses (qwen2.5 has no native function-calling); a malformed/
+  unparseable supervisor response fails safe to `"finish"`, not an error or an infinite loop.
+- `app/chatbot/eval/run_multi_agent_smoke_test.py` — live demo script, prints the full specialist
+  routing trace plus the final answer for a few representative questions.
+- `tests/chatbot/test_multi_agent.py` — 12 unit tests, fully mocked (`tools.py` functions and
+  `generate_fn` both faked), no live DB/LLM required.
+
+**Zero blast radius, checkable**: nothing changed in `graph.py`/`tools.py`/`retrieval.py`/
+`access_control.py`/`mcp_server.py`/the live chat page — `multi_agent.py` only imports
+`app.chatbot.tools`'s functions, unmodified.
+
+**The role-handling decision.** Same discipline as `graph.py`/`mcp_server.py`: `role` is a plain
+parameter of `run_multi_agent_turn`, supplied by the trusted caller, never a field the supervisor's
+JSON output can set and never something a specialist node reads from LLM-generated text — the threat
+model here matches `graph.py`'s own (one trusted process, an authenticated role passed in by the
+caller), not the MCP server's stricter one (an external client's LLM choosing arguments).
+
+**Measured results, live** (run against the golden-drilldown container, real data, `qwen2.5:3b`):
+
+"What skills do Python-focused candidates in this system typically have?" (role=admin):
+- hop 1: `ranking_specialist(entity_type=candidate, required_skills=[Python])` → real ranked list
+  (Kimberly Dudley, Daniel Bright, Lisa Alvarado, Amber Wright, ...).
+- hop 2: `retrieval_specialist(query="What other skills do Python-focused candidates typically have?")`
+  → real chunks (chunk 49 "Skill: Python. Category: programming.", chunk 9005, a job-posting excerpt).
+- Final answer: "Python-focused candidates in this system typically have Python as a skill, and often
+  have other relevant skills such as Django, Power BI, teaching, communication, Plumbing, Supply Chain,
+  Tableau, and TypeScript."
+
+"Who are the top candidates with Python and AWS experience?" (role=admin) → routed to
+`ranking_specialist(entity_type=candidate, required_skills=[Python, AWS])`, real ranked results (Jamie
+Atkins, Victor Nelson, Kimberly Dudley, Daniel Nguyen, Ashley Jenkins), synthesized correctly.
+
+"What skills does candidate 1 have?" (role=admin) → routed to
+`structured_data_specialist(entity_type=candidate, entity_id=1)` → real fields (Allison Hill, 24 years,
+Cloud Engineer, skills including Kubernetes/Go/JavaScript), synthesized correctly.
+
+**The role-gate proof**, same question under both roles:
+- `role=employer`: `structured_data_specialist` → `{}` (gated out, not an error) — answer: "The
+  information provided does not contain details about the skills of candidate 1."
+- `role=admin`: `structured_data_specialist` → real fields (Allison Hill, JavaScript/Kubernetes/
+  Copywriting/Go/Budgeting) — answer correctly cites them.
+
+**What this does NOT prove / still open**: no persistent memory/context across turns (planned next,
+final step of the 3-part sequence); the small model doesn't reliably decide to `"finish"` early — in 2
+of the 3 demo questions above, it repeated the same specialist call with identical arguments on hop 2
+rather than finishing after hop 1, and the `max_hops` cap (not the model's own judgement) is what
+actually ended the loop both times. This is the same prompt-sensitivity/small-model-routing limitation
+already documented for the single-agent case (see Known Limitations) — the supervisor split did not fix
+it, and arguably made the redundant-call pattern more visible, not less; a reasonable follow-up
+(de-duplicating repeated specialist+argument pairs before re-invoking) is not done this pass.
+
 ## Known Limitations
 
 - 11 of 100 courses share a title with another course (`Course.title` has no uniqueness
@@ -1088,7 +1154,10 @@ DB, by construction (all 4 wrapped functions are read-only).
   agentic-AI capability additions (MCP server → multi-agent orchestration → memory/context layer, in
   that order). Known limit: stdio transport only, read-only tools, no persisted chat history for
   MCP-routed calls — explicitly out of scope for this pass, not an oversight.
-- **Multi-agent orchestration**: not started — planned next.
+- **Multi-agent orchestration: done (2026-12-01)** — see "Multi-agent orchestration" above. Second of
+  three planned agentic-AI capability additions. Known limit: the small model's supervisor often
+  doesn't finish early, relying on the `max_hops` cap rather than its own judgement — not fixed this
+  pass (see that section's "still open" note).
 - **Memory/context layer**: not started — planned after multi-agent orchestration.
 
 ## Related Documents
