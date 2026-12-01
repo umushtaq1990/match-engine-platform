@@ -77,3 +77,23 @@ llama-index-core==0.14.25
 # destructively (broke fastapi routing in the shared dev venv, reverted).
 # This file has no fastapi/starlette pin to conflict with.
 mcp==2.3.0
+# app/chatbot/multi_agent.py -- LangGraph's own two-part memory architecture:
+# PostgresSaver (short-term, thread-scoped checkpointer) and PostgresStore
+# (long-term, cross-thread store), both shipped from this one package
+# (confirmed live by inspecting the wheel: langgraph.store.postgres.__init__
+# exports PostgresStore/AsyncPostgresStore; langgraph.checkpoint.postgres
+# exports PostgresSaver). Not already pulled in by the base `langgraph` pin
+# above -- that only ships the in-memory InMemorySaver/InMemoryStore
+# (confirmed live: `from langgraph.checkpoint.postgres import PostgresSaver`
+# raises ModuleNotFoundError without this). Depends on psycopg (v3,
+# `psycopg[binary,pool]`), a different driver name than this project's
+# existing psycopg2-binary -- no expected collision, confirmed by a clean
+# install in this file's own isolated dependency set (no fastapi/starlette
+# here to conflict with, same reasoning as mcp==2.3.0 above).
+langgraph-checkpoint-postgres==3.2.1
+# Confirmed live: langgraph-checkpoint-postgres only declares a bare `psycopg`
+# dependency, not the `[binary,pool]` extra -- without it, PostgresSaver/
+# PostgresStore fail at import with "no pq wrapper available" (no libpq on
+# this host). Pinning the extra explicitly rather than relying on a
+# transitive bare install.
+psycopg[binary,pool]==3.3.9
