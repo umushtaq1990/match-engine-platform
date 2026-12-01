@@ -17,6 +17,11 @@
 # -r requirements-golden-drilldown.txt` alone hits a real, pre-existing
 # ResolutionImpossible -- a separate problem from this one line).
 langgraph==1.2.24
+# tests/chatbot/test_llamaindex_retriever.py imports
+# app.chatbot.eval.llamaindex_retriever directly to unit-test
+# OllamaEmbedding -- same reasoning as the langgraph line above, pinned to
+# match requirements-golden-drilldown.txt's version.
+llama-index-core==0.14.25
 pytest==8.3.3
 httpx==0.27.2
 ruff==0.7.4
