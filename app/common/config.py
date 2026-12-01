@@ -106,6 +106,18 @@ class Settings(BaseSettings):
     # --- MLflow tracking (app/embeddings, app/extraction, app/evaluation eval harnesses) --
     mlflow_tracking_uri: str = "http://localhost:5000"
 
+    # --- MCP tool server (app/chatbot/mcp_server.py) --------------------
+    # Fixed server-side, deliberately NOT an MCP tool parameter: an MCP
+    # client's LLM chooses tool *arguments* from conversation context,
+    # including attacker-controlled retrieved content -- if role were a
+    # parameter, a prompt-injection payload could ask for role="admin" and
+    # defeat app.chatbot.access_control's fail-closed design outright. This
+    # is an operator/deployment decision (set before the server process
+    # starts), never a request-time one. Defaults to "employer" -- the same
+    # safe, public-only-visibility posture allowed_visibilities() itself
+    # falls back to for an unrecognized role.
+    mcp_server_role: str = "employer"
+
 
 settings = Settings()
 """Process-wide singleton. Import this, not the `Settings` class, unless a

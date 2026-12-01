@@ -788,6 +788,107 @@ schema doesn't actually use. Unit-tested (`tests/chatbot/test_guardrails.py`,
 addresses in non-US formats without a recognized street suffix, and candidate names themselves if
 that were ever decided to need protecting (it currently deliberately isn't — see point 2 above).
 
+## MCP tool server (2026-12-01)
+
+**Motivation.** A portfolio/capability demonstration of the Model Context Protocol (MCP), decoupled
+from the live LangGraph agent: any MCP-aware client (Claude Desktop, Claude Code, a custom MCP client)
+can call the same 4 vetted chatbot tools this app's own agent uses, over the standard stdio transport,
+with no changes to `graph.py`/`tools.py`/`retrieval.py`/the live Streamlit page. First of three planned
+additions (MCP server → multi-agent orchestration → memory/context layer), explicitly scoped to
+breadth of a correctly-implemented, recognizable pattern over deep project-specific utility.
+
+**What was built** (all new, nothing existing touched):
+- `app/chatbot/mcp_server.py` — four `@mcp.tool()`-decorated wrappers, one per existing
+  `app.chatbot.tools` function (`search_knowledge_base`, `lookup_structured_data`,
+  `lookup_graph_context`, `rank_by_criteria`), each a thin adapter: open a `SessionLocal()`, call the
+  existing function unmodified, serialize the return value, close the session. Tool descriptions reused
+  verbatim from `tools.py`'s own `TOOL_SPECS`/`GRAPH_TOOL_SPEC`/`RANK_TOOL_SPEC` dicts.
+- `app/chatbot/eval/run_mcp_smoke_test.py` — live verification script; spawns the real server as a
+  stdio subprocess via the MCP SDK's own `Client`/`StdioServerParameters` (the same way a real client
+  would) and calls all 4 tools against the real Postgres/Neo4j/Ollama stack.
+- `tests/chatbot/test_mcp_server.py` — 7 unit tests, `app.chatbot.tools` functions mocked, no live
+  DB/transport needed.
+- `app/chatbot/mcp_server.claude_desktop_config.example.json` (+ a sibling `.md` explaining each field)
+  — a point-and-click demo config for Claude Desktop/Claude Code.
+- New `mcp_server_role` field on `app.common.config.Settings` (env var `MCP_SERVER_ROLE`, default
+  `"employer"`).
+- `mcp==2.3.0` added to `app/requirements-golden-drilldown.txt` only — see the dependency-conflict
+  finding below for why not `requirements-dev.txt` too.
+
+**Zero blast radius, checkable**: nothing changed in `graph.py`/`tools.py`/`retrieval.py`/
+`access_control.py`/the live chat page.
+
+**The role-handling decision (most important design choice).** `role` — which gates confidential
+candidate data via `app.chatbot.access_control.allowed_visibilities` — is fixed server-side via
+`settings.mcp_server_role`, read once into a module constant, and is **not** a parameter on any
+`@mcp.tool()`-decorated function. An MCP client's LLM chooses tool *call arguments* from conversation
+context, which may include attacker-controlled retrieved content — if `role` were a parameter, a
+prompt-injection payload could simply ask for `role="admin"` and defeat the existing fail-closed design
+outright. Because the wrapper functions have no `role` parameter, this is structural, not just a
+convention: confirmed live (see `test_no_wrapper_exposes_a_role_parameter` and the real
+`list_tools()` output below) that the MCP schema the SDK generates from each function's signature has
+no slot for a connected LLM to put one in. Changing which role the server runs as is an operator
+decision made before the process starts, never a request-time one.
+
+**API drift note, for future readers.** Most existing MCP examples/tutorials (and most LLM training
+data) show `from mcp.server.fastmcp import FastMCP`. The official SDK renamed this to `MCPServer` in
+its v2 line — confirmed live against the current PyPI release (`mcp==2.3.0`) and the SDK's own
+README/docs site on 2026-11-30: `from mcp.server import MCPServer`, `@mcp.tool()` itself unchanged,
+client side is `from mcp import Client, StdioServerParameters` (not the v1 `stdio_client`/
+`ClientSession`). `from mcp.server.fastmcp import FastMCP` now raises `ModuleNotFoundError`.
+
+**Dependency conflict found and resolved, not assumed.** Attempted to add `mcp==2.3.0` to the shared
+`requirements-dev.txt` exactly like `llama-index-core` was added for the LlamaIndex comparison, and it
+broke `fastapi` for real: `mcp`'s `sse-starlette>=3.0.0` dependency hard-requires `starlette>=0.49.1`,
+incompatible with `requirements-api.txt`'s pinned `fastapi==0.115.0` (`starlette<0.39.0`)/
+`prometheus-fastapi-instrumentator==7.0.0` (`starlette<1.0.0`) — both pulled into `requirements-dev.txt`
+via `-r requirements-api.txt`. Confirmed destructively: installed it, then
+`tests/analytics/test_auth.py` failed to even collect (`TypeError: Router.__init__() got an unexpected
+keyword argument 'on_startup'`); reverted immediately (`pip uninstall mcp mcp-types sse-starlette`,
+reinstalled `starlette==0.38.6`/`uvicorn==0.30.6`, confirmed the test passed again). Resolution: `mcp`
+lives only in `requirements-golden-drilldown.txt` (no fastapi/starlette pin there to conflict with);
+`test_mcp_server.py` opens with `pytest.importorskip("mcp")` so it skips cleanly in the shared dev
+venv/CI (same precedent this directory already uses for DB-unavailable tests) and genuinely runs inside
+the golden-drilldown container or an isolated scratch venv.
+
+**Second gotcha found and resolved: MLflow is required even though the smoke test never calls MLflow
+itself.** `app.extraction.ollama_client.embed()` (called transitively by `search_knowledge_base`) is
+`@mlflow.trace`-decorated, and `MLFLOW_TRACKING_URI` is read globally from the environment the moment
+`mlflow` is imported. This is the exact same hang mechanism documented in the LlamaIndex comparison
+work: with `mlflow` unreachable, the decorator's async span-export path hangs rather than failing fast.
+The smoke test's `StdioServerParameters(env=...)` explicitly passes `MLFLOW_TRACKING_URI` through for
+this reason, and `docker compose up -d mlflow` must be running before the live run.
+
+**Third gotcha, SDK-level, confirmed live.** `StdioServerParameters`'s spawned subprocess does **not**
+inherit the parent process's full environment — only a minimal POSIX allow-list, plus whatever is
+explicitly passed via its own `env=` dict (confirmed with a throwaway test server reading
+`os.environ`: a var set in the parent's shell did not reach the child unless passed explicitly).
+`run_mcp_smoke_test.py` builds the child's environment explicitly for this reason.
+
+**Measured results, live** (run against the `golden-drilldown` container, real data, 2026-12-01):
+
+`list_tools()` → `['search_knowledge_base', 'lookup_structured_data', 'lookup_graph_context',
+'rank_by_criteria']`, all four with non-empty descriptions.
+
+The role-gate proof, same `lookup_structured_data(entity_type="candidate", entity_id=3)` call:
+- `MCP_SERVER_ROLE=admin` → `{'candidate_id': 3, 'full_name': 'Kristina Baldwin', 'years_experience':
+  22, 'target_occupation': 'Teacher 2', 'skills': [...]}` (real confidential fields).
+- `MCP_SERVER_ROLE=employer` → `{}` (gated out, not an error).
+- Same pattern on `rank_by_criteria(entity_type="candidate", required_skills=["Python"])`: `admin`
+  returns 3 real ranked candidates; `employer` returns `{}`. Job-entity calls
+  (`lookup_structured_data`/`lookup_graph_context` with `entity_type="job"`) are unaffected by role
+  either way — jobs aren't confidential-gated, consistent with `access_control.py`.
+
+`search_knowledge_base(query="candidates with Python experience")` returned a real chunk (id 8079,
+job-posting text mentioning Python) under `employer`, and a different real chunk (id 29, a candidate
+profile) under `admin` — same semantic search, same embedding model, as expected since chunk search
+isn't role-filtered by content type, only by `DocumentChunk.visibility`.
+
+**What this does NOT prove / still open**: no HTTP/network-exposed MCP transport (stdio only, by
+design); no multi-agent orchestration yet (planned next); no persistent memory/context across tool
+calls (planned after that); this server is a read path only — it exposes no tool that writes to the
+DB, by construction (all 4 wrapped functions are read-only).
+
 ## Known Limitations
 
 - 11 of 100 courses share a title with another course (`Course.title` has no uniqueness
@@ -877,6 +978,12 @@ that were ever decided to need protecting (it currently deliberately isn't — s
 - A uniqueness constraint (or provider+title disambiguation) on `Course.title` would close the one
   remaining precision gap (see Known Limitations) — worth doing before Phase 2/3 numbers are
   compared against Phase 1's course category specifically.
+- **MCP tool server: done (2026-12-01)** — see "MCP tool server" above. First of three planned
+  agentic-AI capability additions (MCP server → multi-agent orchestration → memory/context layer, in
+  that order). Known limit: stdio transport only, read-only tools, no persisted chat history for
+  MCP-routed calls — explicitly out of scope for this pass, not an oversight.
+- **Multi-agent orchestration**: not started — planned next.
+- **Memory/context layer**: not started — planned after multi-agent orchestration.
 
 ## Related Documents
 
