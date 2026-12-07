@@ -47,12 +47,12 @@ enforced across workers, not a true global limit. **Fixed** by pointing `api` an
 
 **What the API-key model does NOT protect against**:
 - A single leaked key grants full access to every endpoint, no scoping, no per-caller differentiation, no revocation short of rotating the one key.
-- No TLS termination anywhere, a real nginx reverse proxy now exists ( `docs/architecture/ingress-and-identity.md`) but with no real certificate configured; it's still plain HTTP end-to-end. TLS at the proxy is the obvious next step before any non-localhost exposure, not built yet.
+- TLS now terminates at the Load Balancer (self-signed cert, `docs/architecture/ingress-and-identity.md`'s "Production hardening (2026-12-07)"), closing the plain-HTTP-end-to-end gap for the public-facing hop. Still self-signed (browser trust warning, no real CA) and internal hops behind the Load Balancer (Reverse Proxy → Frontend, Gateway → api/extraction, container-to-Keycloak) remain plain HTTP — TLS was added at the edge, not re-encrypted at every internal hop, which is standard but worth being explicit about.
 - No audit log of who called what, when.
 
 **Other known gaps**:
-- No OAuth2/JWT for service-to-service calls, no per-caller identity on the APIs themselves, acceptable now (assumption A9), revisit before any shared deployment. (Separately, added real SSO/OIDC login for the human-facing Frontend, see `docs/architecture/ingress-and-identity.md`, but that's a login gate on the UI, not a replacement for the static `JME_API_KEY` the APIs themselves still check.)
-- No TLS (local-only; reverse proxy terminates connections in plaintext, no cert).
+- No OAuth2/JWT for service-to-service calls, no per-caller identity on the APIs themselves, acceptable now (assumption A9), revisit before any shared deployment. (Separately, added real SSO/OIDC login for the human-facing Frontend, see `docs/architecture/ingress-and-identity.md`, but that's a login gate on the UI, not a replacement for the static `JME_API_KEY` the APIs themselves still check.) The API Gateway also now checks that same static key before proxying (`docs/architecture/ingress-and-identity.md`'s Production hardening) — defense-in-depth, not per-caller identity; it's still the one shared secret, not OAuth2/JWT.
+- No TLS internally (local-only; Reverse Proxy/Gateway/Keycloak hops stay plain HTTP — only the public Load Balancer hop is TLS now, see above).
 - No secrets manager, env-var placeholders only (assumption A7).
 - Dependency/image scanning (Trivy) currently runs report-only (`exit-code: 0`). No findings have been triaged into a known-acceptable baseline yet, so failing the build on every CRITICAL finding today would likely fail on base-image CVEs nobody has looked at, not real newly-introduced risk.
 
