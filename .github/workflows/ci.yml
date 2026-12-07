@@ -381,6 +381,8 @@ jobs:
           assert r.status_code == 200, r.text
           print('frontend -> api internal call ok')
           "
+      - name: Generate self-signed TLS cert for the Load Balancer (Phase 54)
+        run: ./docker/certs/generate-self-signed-cert.sh
       - name: Start the ingress layer (Phase 28 — Load Balancer, Reverse Proxy, API Gateway)
         run: docker compose up -d gateway reverseproxy-1 reverseproxy-2 loadbalancer
       - name: Wait for ingress layer healthy
@@ -412,7 +414,10 @@ jobs:
           # fragile window — confirmed locally by reproducing the same transient 502 against
           # a just-restarted gateway container, which resolved itself within seconds.
           for attempt in $(seq 1 10); do
-            upstreams=$(for i in 1 2 3 4; do curl -s -D - -o /dev/null http://localhost:8080/ | grep -i '^x-upstream'; done | sort -u | wc -l)
+            # Phase 54: :8080 now only 301-redirects to :8443 (TLS) — the
+            # actual load-balanced content, and its X-Upstream header, live
+            # there now. -k: self-signed cert, no real CA in this demo.
+            upstreams=$(for i in 1 2 3 4; do curl -sk -D - -o /dev/null https://localhost:8443/ | grep -i '^x-upstream'; done | sort -u | wc -l)
             [ "$upstreams" -eq 2 ] && break
             echo "round-robin attempt $attempt: saw $upstreams distinct upstream(s), retrying..."
             sleep 2
@@ -435,16 +440,16 @@ jobs:
             # not a failure. `|| true` stops that from tripping `set -e` before the actual
             # status-code assertion below ever runs — the real, deterministic bug that broke
             # this step the first time it ever got this far in CI (not a race after all).
-            ws_status=$(curl -s -o /dev/null -w '%{http_code}' -i -N \
+            ws_status=$(curl -sk -o /dev/null -w '%{http_code}' -i -N \
               -H "Connection: Upgrade" -H "Upgrade: websocket" \
               -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
-              "http://localhost:8080/_stcore/stream" --max-time 3 || true)
+              "https://localhost:8443/_stcore/stream" --max-time 3 || true)
             [ "$ws_status" = "101" ] && break
             echo "websocket attempt $attempt: status=$ws_status"
             sleep 2
           done
           test "$ws_status" = "101"
-          echo "websocket passthrough ok: 101 Switching Protocols through loadbalancer -> reverseproxy -> frontend"
+          echo "websocket passthrough ok: 101 Switching Protocols through loadbalancer -> reverseproxy -> frontend (TLS)"
       - name: Smoke-test SSO (Phase 29 — Keycloak rejects wrong password, accepts correct one)
         run: |
           set -e
