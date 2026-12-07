@@ -41,17 +41,79 @@ All verified against the real running containers, not assumed from config alone:
 - Websocket passthrough through the full chain: a raw HTTP/1.1 Upgrade handshake (`Connection: Upgrade`, `Upgrade: websocket`) sent to `http://localhost:8080/_stcore/stream` returned `101 Switching Protocols` confirms Load Balancer to Reverse Proxy to Frontend preserves the websocket upgrade end to end, not just plain HTTP GETs. Page title (`<title>Streamlit</title>`) also confirmed rendering through the full chain.
 - A real bug found and fixed during verification: the `gateway`/`reverseproxy`/`loadbalancer` healthchecks initially used `http://localhost/...`, which failed with "connection refused" Alpine's `wget` resolves `localhost` to `::1` first, but nginx (as configured here) only binds `0.0.0.0:80` (IPv4), not `[::]:80`. Fixed by healthchecking `127.0.0.1` explicitly instead of `localhost`.
 
+### Production hardening (2026-12-07)
+
+Closes most of this Part's prior Known Limitations/Roadmap: TLS, an edge auth check at the Gateway, edge
+rate limiting, and basic security headers/request filtering. Still plain `nginx:1.27-alpine`, no custom
+Dockerfile, no new image — same tool choice ADR 0002 made, extended rather than reversed.
+
+**TLS**: terminated at `loadbalancer` (the real sole public entry point today — not Reverse Proxy; the
+older "Reverse Proxy is the TLS point" framing was aspirational and has been corrected). Self-signed cert,
+generated once via `docker/certs/generate-self-signed-cert.sh` (idempotent, not auto-run by compose, same
+"manual documented step" convention as `migrate`/`seed`), mounted read-only. `:8080` now only 301-redirects
+to `:8443`; `/healthz` on `:8080` bypasses the redirect (a plain-HTTP endpoint) so the container healthcheck
+doesn't need a TLS-capable `wget` — confirmed live that Alpine's busybox `wget` has no SSL support, so this
+wasn't a hypothetical.
+
+**Gateway auth**: a shared-secret `X-API-Key` check (the same header/convention `api`/`extraction`/
+`analytics` already use) added at the Gateway, before a request ever reaches those services — real
+defense-in-depth, not a duplicate of nothing. Deliberately **not** JWT: stock nginx has no RS256/JWKS
+verification without Lua/njs, and ADR 0002 explicitly chose plain nginx; moving real JWT verification to
+the edge stays open (see Roadmap below, unchanged on that specific point). The committed `nginx.conf`
+can't hold the literal secret, so the Gateway's server block moved to
+`docker/nginx-gateway/templates/default.conf.template`, rendered by the official nginx image's own
+`envsubst`-on-`*.template` entrypoint mechanism (no custom Dockerfile) — confirmed live by `cat`-ing the
+rendered `/etc/nginx/conf.d/default.conf` inside the running container: `${JME_API_KEY}` was replaced with
+the real value, while nginx's own `$http_x_api_key`/`$request_uri`/`$host` variables (not real environment
+variables) passed through untouched.
+
+**Edge rate limiting**: `limit_req_zone`/`limit_req` at both `loadbalancer` (30r/s, burst 50) and `gateway`
+(20r/s, burst 30) — deliberately coarser than the existing per-API-key Redis limiter inside each service
+(100/minute ≈ 1.67r/s), since this is a defense-in-depth layer catching abusive/DoS-shaped bursts before
+they reach app code, not a replacement for the fine-grained one. `limit_req_status 429` so rejections
+return the conventional status instead of nginx's `503` default.
+
+**Security headers + basic request filtering**: `X-Content-Type-Options`, `X-Frame-Options`,
+`Referrer-Policy`, and (TLS server only) `Strict-Transport-Security`, plus method allow-listing, dotfile
+denial, a `client_max_body_size 25m` cap, and a small illustrative deny-list on the request URI for a few
+obvious attack signatures. Explicitly **not** a real WAF (no ModSecurity/OWASP CRS) and deliberately **no
+CSP** — Streamlit's inline-script/websocket usage made a safe CSP non-trivial to verify without risking
+breaking the UI; left out rather than shipped untested.
+
+Verified against the real running stack, not assumed from config:
+
+- TLS handshake succeeds: `curl -vk https://localhost:8443/healthz` → `200`. `curl http://localhost:8080/`
+  → `301` to `https://localhost:8443/` (a real bug caught live and fixed: the first version redirected to
+  `https://$host$request_uri` with no port, which would have silently pointed browsers at the standard
+  `443`, not the actually-published `8443`).
+- Gateway auth: `curl http://localhost:8099/matching/health` with no header → `401`; the same request with
+  `X-API-Key: <the real key>` → `200`.
+- Edge rate limiting: 200 concurrent requests to `https://localhost:8443/healthz` → 186×`200`, 14×`429`
+  (loadbalancer); 150 concurrent authenticated requests to the Gateway → 98×`200`, 52×`429`.
+- Full regression through the new chain: `https://localhost:8443/` still renders the Streamlit frontend
+  (`<title>Streamlit</title>`), and a raw websocket Upgrade handshake through the full
+  `loadbalancer → reverseproxy → frontend` path over TLS still returns `101 Switching Protocols` — the
+  pre-existing flow this phase could have silently broken did not.
+
 ### Known Limitations
 
-- No TLS ; Reverse Proxy terminates connections in plaintext. The real TLS-termination responsibility this component would have in production isn't exercised here (see [security-and-threat-model.md](../security-and-threat-model.md)).
-- No JWT/auth validation at the Gateway, it's pure routing, no rate limiting or token checks of its own (the APIs' existing `JME_API_KEY` check and Redis-backed rate limiting, documented in [security-and-threat-model.md](../security-and-threat-model.md) and [data-platform/redis-infrastructure.md](data-platform/redis-infrastructure.md), are unchanged and still the only enforcement).
+- Self-signed cert → every browser shows a trust warning; there is no real CA here, by design for a local
+  demo (see Production hardening above).
+- Gateway auth is a shared secret, not JWT — a caller with the key is trusted, the Gateway does not verify
+  *who* that caller is the way `api/jwt_auth.py` does for individual end users. See Roadmap.
+- The basic request-filtering deny-list (Production hardening above) is illustrative, not a real WAF —
+  it catches a few obvious signatures, nothing like OWASP CRS coverage.
+- No CSP header — deliberately omitted rather than shipped untested against Streamlit's actual script/
+  websocket usage.
 - Load Balancer is nginx, not a cloud-managed service, an intentional choice given this project's no-real-Azure-subscription constraint (assumption A1), not a claim that this is how a real deployment's Load Balancer would be built (see [ADR 0002](../adr/0002-build-the-ingress-layer.md)).
 - Gateway/Reverse Proxy healthchecks use IPv4-only `127.0.0.1` rather than fixing nginx to also bind `[::]`/dual-stack, sufficient for this project's local-only scope.
 
 ### Roadmap
 
-- JWT validation at the Gateway (rejecting unauthenticated requests before they reach `api`/`extraction`) once the SSO tokens below are something the Gateway could plausibly check, not built yet, see Part 2's Known Limitations.
-- A real TLS certificate at the Reverse Proxy (even a self-signed one) if this project ever needs to demonstrate HTTPS locally.
+- Real JWT/token validation at the Gateway (rejecting unauthenticated *end users*, not just unauthenticated
+  *callers*, before a request reaches `api`/`extraction`) — still open; would need an auth-aware gateway
+  (Kong/Traefik/OpenResty+Lua) or njs, a bigger step than this phase's shared-secret check. See ADR 0002's
+  "Reconsider when."
 
 ## Part 2 : SSO / Identity (Keycloak)
 
@@ -119,8 +181,15 @@ Verified with real scripted HTTP sessions against the real running stack, not br
 - `st.session_state` is not a hardened session mechanism, it's per Streamlit server connection, not a signed/encrypted cookie-based session a real auth system would use. Acceptable for a local single-user demo, not for anything deployed (same class of gap as `JME_API_KEY`, assumption A9).
 - No **ID token** signature verification — `decode_id_token`'s payload is still base64-decoded and trusted as-is, used only for display claims (username, name, email) shown in the UI, never for authorization. This is now a narrower gap than it used to be: issue #26 added real signature verification on the separate **access token** (the one actually sent on every backend call, see below) — the ID token remains unverified because nothing security-sensitive is ever decided from it.
 - Both login and registration use direct server-side calls to Keycloak (a Resource Owner Password grant and the Admin API, respectively) instead of a redirect-based Authorization Code flow: the Streamlit app itself collects and transmits the raw password, rather than Keycloak's own hosted page handling it and the app never seeing it (the standard OAuth2 advice for browser apps). Chosen deliberately so both forms render inline under the app's own heading instead of a separate browser tab/window; acceptable for a local demo over a trusted internal Docker network, not a pattern to carry into anything handling real user credentials at scale. PKCE and the CSRF `state` parameter are moot consequences of this — there's no redirect left for either to protect.
-- No TLS anywhere (`sslRequired: "none"` on the realm), see Part 1 and [security-and-threat-model.md](../security-and-threat-model.md).
-- No JWT validation at the API **Gateway** specifically — issue #26 added real verification at the `api` service itself (`app/api/jwt_auth.py`), not the Gateway layer, so a request that somehow reached `api` directly (bypassing the Gateway) would still be checked, but the Gateway itself still just routes without inspecting tokens. See Part 1's Roadmap.
+- No TLS for Keycloak itself (`sslRequired: "none"` on the realm) — container-to-container calls to
+  `keycloak:8080` stay plain HTTP regardless of the edge TLS added in Part 1's Production hardening
+  (2026-12-07), since that terminates at `loadbalancer`, in front of `frontend`, not in front of Keycloak.
+  See [security-and-threat-model.md](../security-and-threat-model.md).
+- No JWT validation at the API **Gateway** specifically — Part 1's Production hardening (2026-12-07) added
+  a shared-secret `X-API-Key` check there, not JWT. Real per-user JWT verification stays at the `api`
+  service itself (`app/api/jwt_auth.py`, issue #26), so a request that somehow reached `api` directly
+  (bypassing the Gateway) would still be checked, but the Gateway doesn't inspect *tokens*, only the
+  shared key. See Part 1's Roadmap.
 - The `candidate`/`employer` role (sourced from the `user_profiles` table, issue #16) is still a pure Frontend-side UI distinction — `api` doesn't check *role* (e.g. "is this caller actually an employer") anywhere, only *ownership* (issue #26: "does this caller own this specific candidate/job record"). A candidate's verified identity can't be used to edit someone else's data, but nothing stops a candidate's token from being presented to an employer-shaped endpoint if it somehow had a matching owned record — acceptable since the UI never constructs that scenario, a real deployment would want role-based route guards too.
 - Registration has no email verification and no rate limiting of its own now that it bypasses Keycloak's own hosted form (which had Keycloak's dev-mode defaults); fine for a local demo, not for anything exposed beyond one machine.
 - The one-time profile form's `assign_realm_role()`/`create_profile()` calls, and the registration form's `create_user()`/`password_grant_login()` calls, have no retry/rollback if one succeeds and a later one fails; a user would just see a Streamlit exception and could retry by refreshing, not a graceful in-app error message or partial-state cleanup (e.g. a Keycloak user created but never logged into or profiled).

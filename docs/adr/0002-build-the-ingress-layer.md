@@ -69,11 +69,22 @@ diagram claims" and "what runs."
   failed because Alpine's `wget` resolves `::1` first while nginx (as configured) only binds
   `0.0.0.0:80` — fixed by healthchecking `127.0.0.1` explicitly.
 
+## Update (2026-12-07): production hardening, same decision
+
+Phase 54 added TLS (self-signed, terminated at `loadbalancer`), a shared-secret `X-API-Key` check at the
+Gateway (via the official nginx image's own `envsubst`-templating, no custom Dockerfile), edge rate
+limiting, and basic security headers/request filtering — see
+`docs/architecture/ingress-and-identity.md`'s Production hardening section. This is additive within the
+original decision (plain nginx), not a reversal of it: the Gateway auth check is a shared secret, not real
+JWT verification, so the "Reconsider when" condition below is still open, not closed.
+
 ## Reconsider when
 
 - If JWT/token validation needs to happen before a request reaches `api`/`extraction` (once
   Phase 29's SSO exists), revisit whether plain nginx is still sufficient or whether an
-  auth-aware gateway (Kong/Traefik/OpenResty+Lua) becomes worth the added complexity.
+  auth-aware gateway (Kong/Traefik/OpenResty+Lua) becomes worth the added complexity. Phase 54's
+  shared-secret check at the Gateway is defense-in-depth, not this — real per-user JWT verification is
+  still only at `api` itself (`app/api/jwt_auth.py`).
 - If this project ever needs a real cloud deployment story beyond the already-stale/documented-only
   `k8s/overlays/azure` (see `docs/operations/kubernetes.md`'s Known Limitations), Load Balancer should become
   a real Azure Load Balancer / Application Gateway, not nginx — this ADR's choice is a local-demo
