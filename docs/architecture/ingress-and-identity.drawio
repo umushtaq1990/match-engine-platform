@@ -94,12 +94,12 @@
         <mxCell id="Ft2ls5lo251c2oLnpMc2-4" edge="1" parent="1" source="Ft2ls5lo251c2oLnpMc2-1" style="edgeStyle=none;html=1;entryX=0.86;entryY=-0.024;entryDx=0;entryDy=0;entryPerimeter=0;" target="frontend" value="">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="Ft2ls5lo251c2oLnpMc2-10" edge="1" parent="1" source="Ft2ls5lo251c2oLnpMc2-5" style="edgeStyle=none;html=1;entryX=0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#333333;strokeWidth=2;" target="Ft2ls5lo251c2oLnpMc2-1" value="proxies&amp;nbsp;&lt;div&gt;(websocket-aware,&lt;/div&gt;&lt;div&gt;&amp;nbsp;no TLS yet)&lt;/div&gt;">
+        <mxCell id="Ft2ls5lo251c2oLnpMc2-10" edge="1" parent="1" source="Ft2ls5lo251c2oLnpMc2-5" style="edgeStyle=none;html=1;entryX=0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#333333;strokeWidth=2;" target="Ft2ls5lo251c2oLnpMc2-1" value="proxies&amp;nbsp;&lt;div&gt;(websocket-aware,&lt;/div&gt;&lt;div&gt;&amp;nbsp;plain HTTP internally)&lt;/div&gt;">
           <mxGeometry relative="1" x="0.132" y="31" as="geometry">
             <mxPoint as="offset" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="Ft2ls5lo251c2oLnpMc2-9" edge="1" parent="1" source="candidate" style="edgeStyle=none;html=1;strokeColor=#333333;strokeWidth=2;" target="loadbalancer" value="browses (:8080)">
+        <mxCell id="Ft2ls5lo251c2oLnpMc2-9" edge="1" parent="1" source="candidate" style="edgeStyle=none;html=1;strokeColor=#333333;strokeWidth=2;" target="loadbalancer" value="browses (:8443, TLS)">
           <mxGeometry relative="1" x="-0.0641" y="37" as="geometry">
             <mxPoint as="offset" />
             <mxPoint x="20" y="151.81" as="sourcePoint" />
