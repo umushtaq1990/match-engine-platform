@@ -14,6 +14,12 @@ venv/
 # Docker
 *.log
 
+# Local MLflow file-store fallback, created when a script is run directly
+# against a tracking URI that isn't reachable (best-effort logging kicks
+# in, but the client library still creates these locally first).
+mlflow.db
+mlruns/
+
 # OS
 .DS_Store
 Thumbs.db
@@ -27,6 +33,14 @@ data/raw/*
 data/seed/*
 !data/raw/.gitkeep
 !data/seed/.gitkeep
+data/golden/backup/*
+!data/golden/backup/.gitkeep
+data/golden/reports/*
+!data/golden/reports/.gitkeep
 dist/
 k8s/base/secret.yaml
 backups/
+
+# Internal-only docs (kept locally, not shared publicly)
+docs/progress.md
+docs/requirements.md

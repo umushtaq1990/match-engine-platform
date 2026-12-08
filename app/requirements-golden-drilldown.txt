@@ -1,0 +1,99 @@
+-r requirements-base.txt
+streamlit==1.39.0
+plotly==5.24.1
+pandas==2.2.3
+scikit-learn==1.5.2
+# app.clustering.models / app.embeddings.models -- pgvector.sqlalchemy.Vector
+pgvector==0.5.1
+# Trending-skills word cloud on the Skill Clusters 360 page
+wordcloud==1.9.6
+# app.golden.select -> app.golden.seed_curated_occupations ->
+# app.ingestion.generate_synthetic_data imports Faker at module level even
+# though this app never calls anything that uses it.
+Faker==40.54.0
+# Knowledge graph position panel (graph_explainability.py/graph_chart.py):
+# neo4j matches app/requirements-graph.txt's pin. Ego-network layout is a
+# hand-written deterministic radial layout (graph_chart.py), not networkx --
+# no graph-layout library dependency needed for it.
+neo4j==6.4.1
+# graph_explainability.py imports app.extraction.ollama_client.generate()
+# directly (not app.extraction.pipeline, which pulls in skill_cache and a
+# much larger chain for one constant) -- its own transitive dependencies.
+httpx==0.27.2
+mlflow-skinny==3.17.2
+# Chatbot page (app/chatbot/, pages/9_Chatbot.py): LangGraph orchestrates
+# the tool-calling chat turn. requests is app.frontend.oidc's own
+# dependency, reused unmodified for the page's login form (same pin as
+# app/requirements-golden.txt).
+# langgraph force-upgraded 0.2.60 -> 1.2.24: langchain-core 1.x (pulled in
+# by ragas/langchain-community below) is incompatible with the 0.2.x
+# langgraph pin's own langchain-core dependency -- pip's resolver bumps
+# both together. graph.py was re-verified against the 1.x API after this
+# upgrade (see docs/architecture/application-services/rag-chatbot.md).
+langgraph==1.2.24
+# 2.32.5, not app/requirements-golden.txt's 2.32.3 -- langchain-community
+# (below) requires requests>=2.32.5. Only bumped here, this file's own
+# pin, not the shared requirements-golden.txt one.
+requests==2.32.5
+# A second, independent evaluation framework (RAGAS) alongside this
+# project's own hand-rolled eval/metrics.py -- cross-checks our
+# custom LLM-judge prompts against a published, community-vetted
+# implementation. langchain-ollama/-community wrap Ollama as RAGAS's
+# judge LLM; datasets is RAGAS's required input format (HuggingFace
+# Dataset, not a plain list of dicts).
+ragas==0.4.4
+langchain-community==0.4.2
+langchain-ollama==1.1.0
+datasets==5.2.0
+# Second, independent retrieval implementation (app/chatbot/eval/
+# llamaindex_retriever.py + run_llamaindex_eval.py) -- demonstrates
+# LlamaIndex's own Document/VectorStoreIndex/retriever abstractions as a
+# decoupled alternate to this project's hand-rolled pgvector retrieval
+# (app/chatbot/retrieval.py), for a head-to-head precision@k/recall@k
+# comparison on the same golden questions, bypassing the agent for both
+# sides (see rag-chatbot.md's "LlamaIndex retrieval comparison" section for
+# why). llama-index-core only (not the `llama-index` meta-package, which
+# additionally pulls in an OpenAI default LLM/embedding integration this
+# project doesn't use) -- measured directly, not assumed: ~84MB RSS at
+# import time (real transitive deps: nltk/tiktoken/pillow/numpy/aiohttp,
+# not nothing -- less than the Presidio/spaCy evaluation rejected above
+# (~125MB) but not negligible either). Only imported by the two files named
+# above, never by app.chatbot.graph/tools/retrieval or the live chat page,
+# so this cost is paid only when this comparison script actually runs, not
+# by the live page's process. Deliberately NOT paired with
+# llama-index-embeddings-ollama/llama-index-llms-ollama: a thin custom
+# BaseEmbedding subclass (OllamaEmbedding in llamaindex_retriever.py) wraps
+# this project's own app.extraction.ollama_client.embed()/embed_batch()
+# instead, reusing its one HTTP client/timeout policy/MLflow tracing path
+# rather than a second, parallel one.
+llama-index-core==0.14.25
+# app/chatbot/mcp_server.py -- a decoupled MCP (Model Context Protocol)
+# server exposing the chatbot's existing tools to any MCP-aware client, over
+# stdio. Confirmed live (2026-12-01): the current PyPI release is 2.3.0, and
+# the SDK renamed FastMCP -> MCPServer in its v2 line (see mcp_server.py's
+# own docstring). Deliberately NOT added to requirements-dev.txt -- its
+# sse-starlette dependency force-upgrades starlette past what
+# requirements-api.txt's fastapi==0.115.0 pin tolerates; confirmed
+# destructively (broke fastapi routing in the shared dev venv, reverted).
+# This file has no fastapi/starlette pin to conflict with.
+mcp==2.3.0
+# app/chatbot/multi_agent.py -- LangGraph's own two-part memory architecture:
+# PostgresSaver (short-term, thread-scoped checkpointer) and PostgresStore
+# (long-term, cross-thread store), both shipped from this one package
+# (confirmed live by inspecting the wheel: langgraph.store.postgres.__init__
+# exports PostgresStore/AsyncPostgresStore; langgraph.checkpoint.postgres
+# exports PostgresSaver). Not already pulled in by the base `langgraph` pin
+# above -- that only ships the in-memory InMemorySaver/InMemoryStore
+# (confirmed live: `from langgraph.checkpoint.postgres import PostgresSaver`
+# raises ModuleNotFoundError without this). Depends on psycopg (v3,
+# `psycopg[binary,pool]`), a different driver name than this project's
+# existing psycopg2-binary -- no expected collision, confirmed by a clean
+# install in this file's own isolated dependency set (no fastapi/starlette
+# here to conflict with, same reasoning as mcp==2.3.0 above).
+langgraph-checkpoint-postgres==3.2.1
+# Confirmed live: langgraph-checkpoint-postgres only declares a bare `psycopg`
+# dependency, not the `[binary,pool]` extra -- without it, PostgresSaver/
+# PostgresStore fail at import with "no pq wrapper available" (no libpq on
+# this host). Pinning the extra explicitly rather than relying on a
+# transitive bare install.
+psycopg[binary,pool]==3.3.9

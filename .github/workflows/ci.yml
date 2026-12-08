@@ -31,8 +31,8 @@ jobs:
           --health-timeout 3s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install -r app/requirements-dev.txt
@@ -52,9 +52,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: [api, migrate, seed, dataquality, mlflow, analytics, extraction]
+        image: [api, migrate, seed, dataquality, mlflow, analytics, extraction, graph, frontend, cvseed]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build ${{ matrix.image }} image
         run: docker build -f docker/Dockerfile.${{ matrix.image }} -t match-engine-${{ matrix.image }}:ci .
       - name: Scan ${{ matrix.image }} image (Trivy, report-only)
@@ -73,8 +73,13 @@ jobs:
   fresh-volume-smoke-test:
     needs: build-and-scan
     runs-on: ubuntu-latest
+    env:
+      # GitHub Actions runners have no GPU -- without this, `docker compose
+      # up -d ollama` fails ("failed to discover GPU vendor from CDI") on
+      # the base docker-compose.yml's `gpus: all`. See docker-compose.ci.yml.
+      COMPOSE_FILE: docker-compose.yml:docker-compose.ci.yml
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Write CI env file
         run: cp .env.example .env
       - name: Build every service image (including profiled tools)
@@ -89,13 +94,55 @@ jobs:
             sleep 2
           done
           echo "db never became healthy" && docker compose logs db && exit 1
+      - name: Start keycloak
+        run: docker compose up -d keycloak
+      - name: Wait for keycloak healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' jme-keycloak-1 2>/dev/null || echo "starting")
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          echo "keycloak never became healthy" && docker compose logs keycloak && exit 1
+      # Issue #26: the matching API's routes now require a real verified
+      # bearer token, not just X-API-Key -- a throwaway Keycloak user (never
+      # a real credential, the whole environment is destroyed after this
+      # job) lets the rest of this smoke test actually exercise that path,
+      # the same way the real frontend does. Credentials are re-exchanged
+      # for a fresh token in each step that needs one, rather than sharing
+      # one token across the whole job, since this job runs long enough
+      # (pulling Ollama models, etc.) to outlast a short-lived access token.
+      - name: Create a throwaway CI test user in Keycloak
+        run: |
+          set -e
+          admin_secret=$(grep '^KEYCLOAK_ADMIN_CLIENT_SECRET=' .env | cut -d= -f2)
+          admin_token=$(curl -s -X POST http://localhost:8180/realms/jme/protocol/openid-connect/token \
+            -d grant_type=client_credentials -d client_id=jme-admin -d "client_secret=$admin_secret" \
+            | python3 -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
+          # firstName/lastName are required here, not cosmetic -- Keycloak 26's
+          # built-in VERIFY_PROFILE required action is enabled by default and
+          # triggers dynamically (independent of any "defaultAction" flag)
+          # whenever a user is missing a profile field the realm's User
+          # Profile schema requires. Omitting them produces a password-grant
+          # token exchange that 400s with "invalid_grant: Account is not
+          # fully set up" even though the user looks fully set up by every
+          # field the Admin API read-back shows (confirmed by reproducing
+          # this locally against the real stack).
+          code=$(curl -s -o /tmp/ci_user_create_resp.json -w '%{http_code}' -X POST http://localhost:8180/admin/realms/jme/users \
+            -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
+            -d '{"username":"ci-smoke-test@example-synthetic.test","email":"ci-smoke-test@example-synthetic.test","firstName":"CI","lastName":"Smoke","enabled":true,"emailVerified":true,"credentials":[{"type":"password","value":"ci-smoke-test-pw","temporary":false}]}')
+          echo "create user http code: $code"
+          cat /tmp/ci_user_create_resp.json
+          test "$code" = "201"
+          echo "CI_TEST_EMAIL=ci-smoke-test@example-synthetic.test" >> "$GITHUB_ENV"
+          echo "CI_TEST_PASSWORD=ci-smoke-test-pw" >> "$GITHUB_ENV"
       - name: Run migrations
         run: docker compose run --rm migrate
       - name: Confirm all tables exist
         run: |
           count=$(docker exec jme-db-1 psql -U jme -d jme -t -c "select count(*) from information_schema.tables where table_schema='public';")
           echo "table count: $count"
-          [ "$(echo $count | xargs)" = "20" ]
+          [ "$(echo $count | xargs)" = "36" ]
       - name: Seed synthetic data
         run: docker compose run --rm seed
       - name: Confirm seeded row counts
@@ -129,9 +176,25 @@ jobs:
         run: |
           set -e
           api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          # Fetched from inside jme-api-1 (not the host-mapped localhost:8180)
+          # so the token's `iss` claim is the internal issuer
+          # (http://keycloak:8080/realms/jme) that jwt_auth.py requires --
+          # a token obtained via localhost:8180 carries iss=localhost:8180
+          # instead and is rejected with "Invalid issuer" (confirmed during
+          # issue #26 live verification).
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/health)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/candidates/1/job-matches)" = "401"
-          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-API-Key: $api_key" http://localhost:8000/candidates/1/job-matches)" = "200"
+          # Issue #26: X-API-Key alone is no longer enough -- a route-level
+          # JWT check rejects it without a verified bearer token too.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-API-Key: $api_key" http://localhost:8000/candidates/1/job-matches)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" http://localhost:8000/candidates/1/job-matches)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/metrics)" = "200"
       - name: Smoke-test the analytics API (health, auth, ingest)
         run: |
@@ -140,16 +203,82 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8001/health)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8001/events -H 'Content-Type: application/json' -d '{"actor_type":"candidate","actor_id":1,"event_type":"login"}')" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8001/events -H "X-API-Key: $api_key" -H 'Content-Type: application/json' -d '{"actor_type":"candidate","actor_id":1,"event_type":"login"}')" = "201"
-      - name: Confirm the matching API's instrumentation hook reaches analytics
+      - name: Smoke-test Phase 24 engagement segmentation (real synthetic events)
         run: |
           set -e
           api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          response=$(curl -s -H "X-API-Key: $api_key" "http://localhost:8001/actors/candidate/2/segment")
+          echo "$response"
+          echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['segment'] in ('active_seeker','passive_seeker','dormant'); assert 'conversion_rate' in d; print('segmentation ok:', d['segment'])"
+      - name: Confirm the matching API's instrumentation hook reaches analytics via Redis Streams
+        run: |
+          set -e
+          # Phase 21: this hook now publishes via XADD instead of a synchronous
+          # HTTP POST (docs/redis-infrastructure.md "Use case 3") — the
+          # analytics service's background consumer (app/analytics/
+          # stream_consumer.py) picks it up asynchronously, so give it a
+          # couple of seconds rather than asserting instant delivery.
+          api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          # See the "Smoke-test the API" step above for why this token is
+          # fetched from inside jme-api-1 rather than localhost:8180.
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
           before=$(docker exec jme-db-1 psql -U jme -d jme -t -c "select count(*) from analytics.behavioral_events where source='api';" | xargs)
-          curl -s -o /dev/null -H "X-API-Key: $api_key" http://localhost:8000/candidates/2/job-matches
-          sleep 1
+          curl -s -o /dev/null -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" http://localhost:8000/candidates/2/job-matches
+          sleep 3
           after=$(docker exec jme-db-1 psql -U jme -d jme -t -c "select count(*) from analytics.behavioral_events where source='api';" | xargs)
           echo "before=$before after=$after"
           [ "$after" -gt "$before" ]
+      - name: Smoke-test Phase 21 result caching (X-Cache header)
+        run: |
+          set -e
+          api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
+          first=$(curl -s -D - -o /dev/null -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" "http://localhost:8000/candidates/3/job-matches" | grep -i '^x-cache:' | tr -d '\r')
+          second=$(curl -s -D - -o /dev/null -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" "http://localhost:8000/candidates/3/job-matches" | grep -i '^x-cache:' | tr -d '\r')
+          echo "first=$first second=$second"
+          echo "$first" | grep -qi 'MISS'
+          echo "$second" | grep -qi 'HIT'
+      - name: Smoke-test Phase 21 Redis-backed rate limiting (shared counter across worker processes)
+        run: |
+          set -e
+          # Phase 18 found slowapi's default in-memory storage gives each of
+          # api's 4 uvicorn worker processes an independent counter — 150
+          # rapid requests let ~122 through before 429s, not a clean 100. With
+          # REDIS_URL set (docker-compose.yml), all 4 workers share one Redis
+          # counter instead, keyed by X-API-Key (see app/api/rate_limit.py) —
+          # the same key this job's earlier steps already called with, so the
+          # bound checked here is "never more than 100", not an exact count:
+          # a few quota units are already spent by the time this step runs.
+          # See docs/redis-infrastructure.md "Use case 1".
+          api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
+          ok=0
+          limited=0
+          for i in $(seq 1 150); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" "http://localhost:8000/candidates/4/job-matches")
+            [ "$code" = "200" ] && ok=$((ok+1))
+            [ "$code" = "429" ] && limited=$((limited+1))
+          done
+          echo "200s=$ok 429s=$limited"
+          [ "$ok" -gt 0 ] && [ "$ok" -le 100 ] && [ "$limited" -gt 0 ]
       - name: Start ollama (Phase 15 shared model-serving layer)
         run: docker compose up -d ollama
       - name: Wait for ollama healthy
@@ -194,6 +323,145 @@ jobs:
           response=$(curl -s -X POST http://localhost:8002/extract -H "X-API-Key: $api_key" -H 'Content-Type: application/json' -d '{"text":"The ideal candidate must have strong experience with Python."}')
           echo "$response"
           echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); m=d['matches']; assert len(m) >= 1 and any(x['requirement_level']=='required' for x in m), 'expected a required match'; print('extraction ok:', m)"
+      - name: Smoke-test CV upload storage (real SeaweedFS round trip)
+        run: |
+          set -e
+          api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          printf '%%PDF-1.4\n%%ci smoke test cv\n%%%%EOF' > /tmp/ci_test_cv.pdf
+          upload=$(curl -s -X POST http://localhost:8002/candidates/1/cv -H "X-API-Key: $api_key" -F "file=@/tmp/ci_test_cv.pdf;type=application/pdf")
+          echo "$upload"
+          echo "$upload" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['size_bytes'] > 0; print('upload ok:', d)"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8002/candidates/1/cv)" = "401"
+          curl -s http://localhost:8002/candidates/1/cv/download -H "X-API-Key: $api_key" -o /tmp/ci_downloaded_cv.pdf
+          diff /tmp/ci_test_cv.pdf /tmp/ci_downloaded_cv.pdf && echo "downloaded CV matches uploaded CV exactly"
+          reject=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8002/candidates/1/cv -H "X-API-Key: $api_key" -F "file=@/tmp/ci_test_cv.pdf;type=image/png")
+          test "$reject" = "422"
+      - name: Generate synthetic CVs for every candidate
+        run: docker compose run --rm cv-seed
+      - name: Confirm synthetic CVs were generated without overwriting the real upload above
+        run: |
+          set -e
+          count=$(docker exec jme-db-1 psql -U jme -d jme -t -c "select count(*) from candidate_documents;" | xargs)
+          filename=$(docker exec jme-db-1 psql -U jme -d jme -t -c "select original_filename from candidate_documents where candidate_id=1;" | xargs)
+          echo "candidate_documents=$count candidate_1_filename=$filename"
+          [ "$count" = "2000" ]
+          [ "$filename" = "ci_test_cv.pdf" ]
+      - name: Start frontend (Phase 27 demo UI)
+        run: docker compose up -d frontend
+      - name: Wait for frontend healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' jme-frontend-1 2>/dev/null || echo "starting")
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          echo "frontend never became healthy" && docker compose logs frontend && exit 1
+      - name: Smoke-test the frontend (serves, and reaches api/extraction internally)
+        run: |
+          set -e
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8501/_stcore/health)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8501/)" = "200"
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
+          docker exec -e JME_ACCESS_TOKEN="$access_token" jme-frontend-1 python -c "
+          import os, requests
+          r = requests.get(
+              'http://api:8000/candidates/2/job-matches',
+              headers={
+                  'X-API-Key': os.environ['JME_API_KEY'],
+                  'Authorization': f\"Bearer {os.environ['JME_ACCESS_TOKEN']}\",
+              },
+              timeout=10,
+          )
+          assert r.status_code == 200, r.text
+          print('frontend -> api internal call ok')
+          "
+      - name: Generate self-signed TLS cert for the Load Balancer (Phase 54)
+        run: ./docker/certs/generate-self-signed-cert.sh
+      - name: Start the ingress layer (Phase 28 — Load Balancer, Reverse Proxy, API Gateway)
+        run: docker compose up -d gateway reverseproxy-1 reverseproxy-2 loadbalancer
+      - name: Wait for ingress layer healthy
+        run: |
+          for svc in jme-gateway-1 jme-reverseproxy-1-1 jme-reverseproxy-2-1 jme-loadbalancer-1; do
+            for i in $(seq 1 30); do
+              status=$(docker inspect -f '{{.State.Health.Status}}' "$svc" 2>/dev/null || echo "starting")
+              [ "$status" = "healthy" ] && break
+              sleep 2
+            done
+            [ "$status" = "healthy" ] || { echo "$svc never became healthy" && docker compose logs "${svc#jme-}" && exit 1; }
+          done
+      - name: Smoke-test the ingress layer (round-robin, transparent gateway routing, websocket passthrough)
+        run: |
+          set -e
+          api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
+          # Nginx reporting "healthy" only means its own process is listening — not that its
+          # proxy_pass connection to api/frontend has actually been exercised yet. A fresh
+          # container's very first proxied request can transiently 502/refuse while Docker's
+          # embedded DNS and the upstream connection warm up. Retry each check instead of a
+          # single-shot assertion right after the health-wait, since that's exactly the
+          # fragile window — confirmed locally by reproducing the same transient 502 against
+          # a just-restarted gateway container, which resolved itself within seconds.
+          for attempt in $(seq 1 10); do
+            # Phase 54: :8080 now only 301-redirects to :8443 (TLS) — the
+            # actual load-balanced content, and its X-Upstream header, live
+            # there now. -k: self-signed cert, no real CA in this demo.
+            upstreams=$(for i in 1 2 3 4; do curl -sk -D - -o /dev/null https://localhost:8443/ | grep -i '^x-upstream'; done | sort -u | wc -l)
+            [ "$upstreams" -eq 2 ] && break
+            echo "round-robin attempt $attempt: saw $upstreams distinct upstream(s), retrying..."
+            sleep 2
+          done
+          test "$upstreams" -eq 2
+          echo "load balancer round-robin ok: 2 distinct upstreams seen"
+          for attempt in $(seq 1 10); do
+            gw_response=$(curl -s -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" "http://localhost:8099/matching/candidates/2/job-matches")
+            direct_response=$(curl -s -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" "http://localhost:8000/candidates/2/job-matches")
+            [ "$gw_response" = "$direct_response" ] && [ -n "$gw_response" ] && break
+            echo "gateway routing attempt $attempt: gw=$gw_response"
+            sleep 2
+          done
+          test "$gw_response" = "$direct_response"
+          test -n "$gw_response"
+          echo "gateway routing ok: identical response via gateway vs direct"
+          for attempt in $(seq 1 10); do
+            # --max-time deliberately cuts the long-lived websocket stream once the 101
+            # upgrade is confirmed; curl then exits non-zero (timeout), which is expected,
+            # not a failure. `|| true` stops that from tripping `set -e` before the actual
+            # status-code assertion below ever runs — the real, deterministic bug that broke
+            # this step the first time it ever got this far in CI (not a race after all).
+            ws_status=$(curl -sk -o /dev/null -w '%{http_code}' -i -N \
+              -H "Connection: Upgrade" -H "Upgrade: websocket" \
+              -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+              "https://localhost:8443/_stcore/stream" --max-time 3 || true)
+            [ "$ws_status" = "101" ] && break
+            echo "websocket attempt $attempt: status=$ws_status"
+            sleep 2
+          done
+          test "$ws_status" = "101"
+          echo "websocket passthrough ok: 101 Switching Protocols through loadbalancer -> reverseproxy -> frontend (TLS)"
+      - name: Smoke-test SSO (Phase 29 — Keycloak rejects wrong password, accepts correct one)
+        run: |
+          set -e
+          wrong=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            "http://localhost:8180/realms/jme/protocol/openid-connect/token" \
+            -d "grant_type=password&client_id=jme-frontend&username=candidate&password=WRONG")
+          test "$wrong" = "401"
+          echo "keycloak correctly rejected a wrong password"
+          correct=$(curl -s -X POST \
+            "http://localhost:8180/realms/jme/protocol/openid-connect/token" \
+            -d "grant_type=password&client_id=jme-frontend&username=candidate&password=candidate-dev-pw")
+          echo "$correct" | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'access_token' in d; print('keycloak accepted the correct password, real token issued')"
       - name: Compute a sample of embeddings (Phase 17 — all-minilm already pulled above)
         run: docker compose run --rm embeddings-compute python -m app.embeddings.compute_embeddings --candidate-limit 10 --job-limit 30
       - name: Confirm embeddings were stored
@@ -205,11 +473,39 @@ jobs:
         run: |
           set -e
           api_key=$(grep '^JME_API_KEY=' .env | cut -d= -f2)
-          response=$(curl -s -H "X-API-Key: $api_key" "http://localhost:8000/candidates/1/job-matches/semantic?top_k=3")
+          access_token=$(docker exec jme-api-1 python3 -c "
+          import httpx
+          r = httpx.post('http://keycloak:8080/realms/jme/protocol/openid-connect/token',
+              data={'grant_type': 'password', 'client_id': 'jme-frontend', 'username': '$CI_TEST_EMAIL', 'password': '$CI_TEST_PASSWORD', 'scope': 'openid'})
+          assert r.status_code == 200, f'token endpoint returned {r.status_code}: {r.text}'
+          print(r.json()['access_token'])
+          ")
+          response=$(curl -s -H "X-API-Key: $api_key" -H "Authorization: Bearer $access_token" "http://localhost:8000/candidates/1/job-matches/semantic?top_k=3")
           echo "$response"
           echo "$response" | python3 -c "import sys,json; d=json.load(sys.stdin); assert len(d) >= 1, 'expected at least one semantic match'; assert 'skills_similarity' in d[0]; print('semantic matching ok:', d)"
-      - name: Start observability stack (prometheus, cadvisor, grafana)
-        run: docker compose up -d prometheus cadvisor grafana
+      - name: Start neo4j (Phase 19 knowledge graph)
+        run: docker compose up -d neo4j
+      - name: Wait for neo4j healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' jme-neo4j-1 2>/dev/null || echo "starting")
+            [ "$status" = "healthy" ] && exit 0
+            sleep 3
+          done
+          echo "neo4j never became healthy" && docker compose logs neo4j && exit 1
+      - name: Sync the knowledge graph from Postgres
+        run: docker compose run --rm graph-sync
+      - name: Confirm graph nodes/edges were created
+        run: |
+          set -e
+          pass=$(grep '^NEO4J_PASSWORD=' .env | cut -d= -f2)
+          counts=$(docker exec jme-neo4j-1 cypher-shell -u neo4j -p "$pass" "MATCH (n) RETURN count(n) AS nodes;")
+          echo "$counts"
+          echo "$counts" | tail -1 | grep -qv "^0$"
+      - name: Run skill clustering via Neo4j GDS
+        run: docker compose run --rm graph-cluster
+      - name: Start observability stack (prometheus, cadvisor, grafana, loki, promtail)
+        run: docker compose up -d prometheus cadvisor grafana loki promtail
       - name: Verify prometheus is scraping the api and analytics services
         run: |
           for job in api analytics extraction; do
@@ -221,6 +517,22 @@ jobs:
             done
             [ "$ok" = "1" ] || { echo "prometheus never reported $job target as up"; exit 1; }
           done
+      - name: Smoke-test centralized logging (Phase 30 — structured logs really land in Loki)
+        run: |
+          set -e
+          curl -s -o /dev/null http://localhost:8000/health
+          ok=""
+          for i in $(seq 1 15); do
+            count=$(curl -s -G "http://localhost:3100/loki/api/v1/query_range" \
+              --data-urlencode 'query={compose_service="api"} |= "\"service\": \"api\""' \
+              --data-urlencode "start=$(date -u -d '2 minutes ago' +%s)000000000" \
+              --data-urlencode "end=$(date -u +%s)000000000" \
+              --data-urlencode "limit=5" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d['data']['result']))" 2>/dev/null || echo 0)
+            [ "$count" != "0" ] && ok=1 && break
+            sleep 2
+          done
+          [ "$ok" = "1" ] || { echo "no structured api logs found in Loki"; docker compose logs promtail loki; exit 1; }
+          echo "structured JSON logs confirmed landing in Loki"
       - name: Tear down
         if: always()
         run: docker compose --profile tools down -v

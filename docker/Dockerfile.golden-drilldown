@@ -1,0 +1,52 @@
+# Internal, live drill-down explorer over golden-eval results (three
+# pages: Candidates & Job Posts, Skills, Behavioral Analytics). Mostly
+# direct-to-Postgres, read-only -- two exceptions: the Candidate/Job
+# Profile 360 pages' "Knowledge graph position" panel, which reads Neo4j
+# (graph_explainability.py) and makes one short, cached, best-effort LLM
+# call per entity to phrase those graph facts as a narrative (not a
+# recommendation signal, see docs/architecture/data-platform/
+# knowledge-graph.md); and the Chatbot page (app/chatbot/,
+# pages/9_Chatbot.py), the only page in this app requiring login, see
+# docs/architecture/application-services/rag-chatbot.md.
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY app/requirements-base.txt app/requirements-golden-drilldown.txt ./
+RUN pip install --no-cache-dir -r requirements-golden-drilldown.txt
+
+COPY app/db.py ./app/db.py
+COPY app/__init__.py ./app/__init__.py
+COPY app/common/ ./app/common/
+COPY app/ingestion/ ./app/ingestion/
+COPY app/extraction/models.py ./app/extraction/models.py
+COPY app/extraction/ollama_client.py ./app/extraction/ollama_client.py
+COPY app/extraction/__init__.py ./app/extraction/__init__.py
+COPY app/graph/__init__.py ./app/graph/__init__.py
+COPY app/graph/neo4j_client.py ./app/graph/neo4j_client.py
+COPY app/analytics/__init__.py ./app/analytics/__init__.py
+COPY app/analytics/models.py ./app/analytics/models.py
+COPY app/analytics/segmentation.py ./app/analytics/segmentation.py
+COPY app/clustering/__init__.py ./app/clustering/__init__.py
+COPY app/clustering/models.py ./app/clustering/models.py
+COPY app/embeddings/__init__.py ./app/embeddings/__init__.py
+COPY app/embeddings/models.py ./app/embeddings/models.py
+COPY app/matching/ ./app/matching/
+COPY app/golden/__init__.py ./app/golden/__init__.py
+COPY app/golden/build_evaluation_tree.py ./app/golden/build_evaluation_tree.py
+COPY app/golden/models.py ./app/golden/models.py
+COPY app/golden/select.py ./app/golden/select.py
+COPY app/golden/seed_curated_occupations.py ./app/golden/seed_curated_occupations.py
+COPY app/golden/generate_persona_events.py ./app/golden/generate_persona_events.py
+COPY app/golden/vllm_client.py ./app/golden/vllm_client.py
+COPY app/golden/drilldown/ ./app/golden/drilldown/
+COPY app/evaluation/__init__.py ./app/evaluation/__init__.py
+COPY app/evaluation/metrics.py ./app/evaluation/metrics.py
+COPY app/frontend/oidc.py ./app/frontend/oidc.py
+COPY app/chatbot/ ./app/chatbot/
+
+ENV PYTHONPATH=/app
+
+EXPOSE 8502
+
+CMD ["streamlit", "run", "app/golden/drilldown/Home.py", "--server.address=0.0.0.0", "--server.port=8502"]

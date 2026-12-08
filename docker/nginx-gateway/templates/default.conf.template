@@ -1,0 +1,58 @@
+# Phase 54: rendered by the nginx:1.27-alpine entrypoint's envsubst step at
+# container start (only real environment variables get substituted —
+# nginx's own $http_x_api_key/$remote_addr/etc. are not env vars, so they
+# pass through untouched; verified live, see
+# docs/architecture/ingress-and-identity.md's Production hardening section).
+#
+# Gateway auth: a shared-secret X-API-Key check, the same header/convention
+# every backend service already uses (app/api/deps.py etc.), not JWT —
+# stock nginx has no RS256/JWKS support without Lua/njs, and ADR 0002
+# deliberately chose plain nginx; moving real JWT verification to the edge
+# stays an explicit, separate Roadmap item. This is defense-in-depth before
+# a request ever reaches api/extraction, not a replacement for the real
+# verification that still happens at api/jwt_auth.py.
+server {
+    listen 80;
+
+    if ($request_method !~ ^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$) {
+        return 405;
+    }
+    if ($request_uri ~* "(union\s+select|<script|\.\./\.\.)") {
+        return 403;
+    }
+    client_max_body_size 25m;
+
+    location ~ /\. {
+        deny all;
+    }
+
+    location /matching/ {
+        if ($http_x_api_key != "${JME_API_KEY}") {
+            return 401;
+        }
+        limit_req zone=gw_limit burst=30 nodelay;
+
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+        proxy_pass http://api:8000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location /extraction/ {
+        if ($http_x_api_key != "${JME_API_KEY}") {
+            return 401;
+        }
+        limit_req zone=gw_limit burst=30 nodelay;
+
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+        proxy_pass http://extraction:8002/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
